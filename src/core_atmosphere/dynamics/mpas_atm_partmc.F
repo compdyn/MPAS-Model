@@ -459,6 +459,14 @@ module mpas_atm_partmc
    !> noise keep their weight. They stay in the lighter weight classes, so the coarse mode
    !> keeps more computational particles, as with a mass-dependent weight.
    real (kind=RKIND) :: pmc_thin_frac = 0.5_RKIND
+   !> Thin every weight class at once (PMC_THIN_ALL=1) instead of the lightest class first
+   !> (0, the default). Under number-mass weighting the lightest classes hold the large
+   !> particles of the mass branch, so lightest-first thinning removes them first and squeezes
+   !> the weight distribution upward. Thinning every class (each one paired by dry mass, one
+   !> of each pair kept with doubled weight) halves the count and moves the whole distribution
+   !> up one level, keeping its shape, as aero_state_halve does in PartMC. PMC_THIN_FRAC is
+   !> not used then.
+   integer :: pmc_thin_all = 0
    !> Prescribed oxidants (PMC_OX_FILE): O3 and H2O2 are relaxed toward monthly means (dry
    !> mixing ratio in ppb on the model levels, variables o3 and h2o2 of dimensions month, level,
    !> cell in global cell order; tools/make_ox.py) with time scale ox_tau (s), or ox_tau_bl in
@@ -748,6 +756,8 @@ contains
       if (stat == 0) read(envval, *) pmc_thin_merge_r
       call get_environment_variable('PMC_THIN_FRAC', envval, status=stat)
       if (stat == 0) read(envval, *) pmc_thin_frac
+      call get_environment_variable('PMC_THIN_ALL', envval, status=stat)
+      if (stat == 0) read(envval, *) pmc_thin_all
       call get_environment_variable('PMC_OX_FILE', envval, status=stat)
       if (stat == 0) ox_file = envval
       call get_environment_variable('PMC_OX_TAU', envval, status=stat)
@@ -2857,21 +2867,30 @@ contains
       integer, intent(in) :: k, iCell, nCells
       integer, dimension(:), intent(in) :: nEdgesOnCell
       integer, dimension(:,:), intent(in) :: cellsOnCell
-      integer :: n, j, g, g_sel, m, a, b, jk, jd, np, b_best
+      integer :: n, j, g, g_sel, g_lo, g_hi, m, a, b, jk, jd, np, b_best
       real (kind=RKIND) :: xp(NPOS), s_w, kt, w_sel, d, d_best, mk(N_GRP), md(N_GRP), tot(N_GRP)
       integer, allocatable :: sel(:), pair(:,:)
       real (kind=RKIND), allocatable :: key(:), y(:,:)
-      logical, allocatable :: drop(:), used(:)
+      logical, allocatable :: drop(:), used(:), moved(:)
       type(aero_particle_t) :: twin
 
       n = pos(k,iCell) % n
-      if (n > 2*pmc_n_part) allocate(sel(n), key(n), drop(n), pair(2,n), used(n), y(N_GRP,n))
+      if (n > 2*pmc_n_part) allocate(sel(n), key(n), drop(n), pair(2,n), used(n), y(N_GRP,n), moved(n))
       do while (n > 2*pmc_n_part)
-         g_sel = LAGR_GROUPS + 1
+         g_lo = LAGR_GROUPS + 1
+         g_hi = 0
          do j = 1, n
-            g_sel = min(g_sel, aero_states(k,iCell)%apa%particle(j)%weight_class)
+            g_lo = min(g_lo, aero_states(k,iCell)%apa%particle(j)%weight_class)
+            g_hi = max(g_hi, aero_states(k,iCell)%apa%particle(j)%weight_class)
          end do
-         if (g_sel >= LAGR_GROUPS) exit
+         if (g_lo >= LAGR_GROUPS) exit
+         if (pmc_thin_all /= 1) g_hi = g_lo
+         g_hi = min(g_hi, LAGR_GROUPS - 1)
+         drop(1:n) = .false.
+         moved(1:n) = .false.
+         ! one pass: the lightest class, or (PMC_THIN_ALL) every class; particles moved up a
+         ! class in this pass are not thinned again in it
+         do g_sel = g_lo, g_hi
          ! Paired thinning: sort the particles of the class by dry mass, pair neighbours and
          ! keep one of each pair at random, doubling its weight (an unpaired last particle is
          ! kept with probability one half). Every particle is kept with probability one half,
@@ -2881,6 +2900,7 @@ contains
          m = 0
          do j = 1, n
             if (aero_states(k,iCell)%apa%particle(j)%weight_class /= g_sel) cycle
+            if (moved(j)) cycle
             m = m + 1
             sel(m) = j
             key(m) = particle_dry_mass(aero_states(k,iCell)%apa%particle(j))
@@ -2890,12 +2910,12 @@ contains
                       + (log10(max(key(m), 1.0e-30_RKIND)) + 30.0_RKIND) / 41.0_RKIND
             end if
          end do
+         if (m == 0) cycle
          call heap_sort_key(m, key, sel)      ! m reaches thousands at 1000+ particles per cell
          ! thin only the lightest fraction of the class (sorted by dry mass, pairings 0 and 2)
-         if (pmc_thin_frac < 1.0_RKIND .and. pmc_thin_pair /= 1) &
+         if (pmc_thin_frac < 1.0_RKIND .and. pmc_thin_pair /= 1 .and. pmc_thin_all /= 1) &
               m = min(m, max(2, nint(pmc_thin_frac * real(m, RKIND))))
          w_sel = lagr_w * 2.0_RKIND**(g_sel - LAGR_G0)
-         drop(1:n) = .false.
          ! the pairs: (sel(a), sel(a+1)) in sorted order, or greedy nearest in composition
          np = 0
          if (pmc_thin_pair == 2) then
@@ -2968,6 +2988,7 @@ contains
                      aero_states(k,iCell)%apa%particle(jk)%vol = 0.5_RKIND &
                           * (aero_states(k,iCell)%apa%particle(jk)%vol + aero_states(k,iCell)%apa%particle(jd)%vol)
                      aero_states(k,iCell)%apa%particle(jk)%weight_class = g_sel + 1
+                     moved(jk) = .true.
                      drop(jd) = .true.
                      n_merged = n_merged + 1.0_RKIND
                      part_s_thin_var_ind = part_s_thin_var_ind &
@@ -2987,6 +3008,7 @@ contains
             if (jk > 0) then
                s_w = s_w + particle_sulfate(aero_states(k,iCell)%apa%particle(jk)) * w_sel
                aero_states(k,iCell)%apa%particle(jk)%weight_class = g_sel + 1
+               moved(jk) = .true.
             end if
             if (jd > 0) then
                s_w = s_w - particle_sulfate(aero_states(k,iCell)%apa%particle(jd)) * w_sel
@@ -2996,6 +3018,7 @@ contains
             s_bud(SB_THIN, band_of(iCell)) = s_bud(SB_THIN, band_of(iCell)) + s_w
             part_s_thin_var = part_s_thin_var + s_w**2
          end do
+         end do   ! classes of the pass
          ! remove from the end down: the particle moved into a freed slot comes from beyond it
          ! and has been kept
          do j = n, 1, -1

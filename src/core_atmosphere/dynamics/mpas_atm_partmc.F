@@ -1400,6 +1400,8 @@ contains
       integer, dimension(:,:), pointer :: cellsOnCell, verticesOnCell
       integer, pointer :: index_ref, index_src2, nCells, nCellsSolve, nVertLevels
       integer :: iCell, k, i, j, g, rank, n, n2, n_t, i_so4, i_nh4, i_oc, i_bc, i_src, g_n_cells
+      integer :: i_seed0, stat_s
+      character(len=64) :: seed_s
       type (field1DReal), pointer :: owner_field
       real (kind=RKIND), dimension(:), pointer :: owner
       type(spec_file_t) :: file
@@ -1457,7 +1459,15 @@ contains
       end if
       allocate(vols(n_spec))
 
-      call pmc_srand(20261111, domain % dminfo % my_proc_id)
+      ! PMC_SEED also seeds a clean start (on a restart, restart_read reseeds after reading the
+      ! saved stream), so that cold-start runs that differ only in the seed can be compared
+      call get_environment_variable('PMC_SEED', seed_s, status=stat_s)
+      if (stat_s == 0) then
+         read(seed_s, *) i_seed0
+      else
+         i_seed0 = 20261111
+      end if
+      call pmc_srand(i_seed0, domain % dminfo % my_proc_id)
 
       ! find which task owns each halo cell by exchanging a field holding the owner's rank
       call mpas_pool_get_field(diag, 'pmc_owner', owner_field)

@@ -466,6 +466,13 @@ module mpas_atm_partmc
    !> of each pair kept with doubled weight) halves the count and moves the whole distribution
    !> up one level, keeping its shape, as aero_state_halve does in PartMC. PMC_THIN_FRAC is
    !> not used then.
+   !> PMC_THIN_ALL=2: weight window. Each particle's weight is compared with the bridge target
+   !> of its cell, w* = 1 / (1/N_tot + m/M_tot) (N_tot, M_tot: the cell's number and dry
+   !> mass; m: the particle's dry mass), and the half of the particles with the lowest
+   !> w/w* (over-represented relative to an equal number-and-mass split) is thinned, paired
+   !> by dry mass within each weight class. The choice does not depend on the coins, so the
+   !> expected content is unchanged, and the cell's weights are pulled toward the bridge form
+   !> whatever condensation, coagulation and mixing did to them.
    integer :: pmc_thin_all = 0
    !> Prescribed oxidants (PMC_OX_FILE): O3 and H2O2 are relaxed toward monthly means (dry
    !> mixing ratio in ppb on the model levels, variables o3 and h2o2 of dimensions month, level,
@@ -596,6 +603,15 @@ module mpas_atm_partmc
    !> two-group form of notes/07). Each such particle gets the weight w m_mean/m, rounded at
    !> random to a neighbouring power of two, so number and mass are unbiased.
    real (kind=RKIND) :: emit_mfrac = 0.0_RKIND
+   !> PMC_EMIT_BRIDGE=1: with PMC_EMIT_MFRAC = f > 0, every emitted particle, whichever
+   !> distribution it was drawn from, gets the bridge (balance-heuristic) weight
+   !> w_new / ((1 - f) + f m / m_mean), as PartMC's two-group number-mass weighting and
+   !> AeroMELD's bridge weights. Unbiased, and with much less noise in both number and mass
+   !> than the mixture weights of the default (0), where a particle keeps the weight of the
+   !> branch that drew it.
+   integer :: emit_bridge = 0
+   !> PMC_DUST_NDRAW: computational particles per dust emission call (default 2)
+   integer :: dust_ndraw = 2
    !> Sums by this task so far: carbonaceous number (reference, particles) and mass (inventory,
    !> particles, kg); sea salt number (expected, particles) and mass (particles, kg).
    real (kind=RKIND) :: emis_sums(7) = 0.0_RKIND
@@ -869,6 +885,10 @@ contains
       if (stat == 0) read(envval, *) dms_scale
       call get_environment_variable('PMC_EMIT_MFRAC', envval, status=stat)
       if (stat == 0) read(envval, *) emit_mfrac
+      call get_environment_variable('PMC_EMIT_BRIDGE', envval, status=stat)
+      if (stat == 0) read(envval, *) emit_bridge
+      call get_environment_variable('PMC_DUST_NDRAW', envval, status=stat)
+      if (stat == 0) read(envval, *) dust_ndraw
       call get_environment_variable('PMC_DMS_CHEM', envval, status=stat)
       if (stat == 0) pmc_dms_chem = (trim(envval) == '1')
       call get_environment_variable('PMC_NPF', envval, status=stat)
@@ -2871,11 +2891,14 @@ contains
       real (kind=RKIND) :: xp(NPOS), s_w, kt, w_sel, d, d_best, mk(N_GRP), md(N_GRP), tot(N_GRP)
       integer, allocatable :: sel(:), pair(:,:)
       real (kind=RKIND), allocatable :: key(:), y(:,:)
-      logical, allocatable :: drop(:), used(:), moved(:)
+      logical, allocatable :: drop(:), used(:), moved(:), win(:)
+      real (kind=RKIND), allocatable :: rr(:)
+      real (kind=RKIND) :: n_tot, m_tot, r_med, wj
       type(aero_particle_t) :: twin
 
       n = pos(k,iCell) % n
-      if (n > 2*pmc_n_part) allocate(sel(n), key(n), drop(n), pair(2,n), used(n), y(N_GRP,n), moved(n))
+      if (n > 2*pmc_n_part) allocate(sel(n), key(n), drop(n), pair(2,n), used(n), y(N_GRP,n), moved(n), &
+                                      win(n), rr(n))
       do while (n > 2*pmc_n_part)
          g_lo = LAGR_GROUPS + 1
          g_hi = 0
@@ -2884,10 +2907,33 @@ contains
             g_hi = max(g_hi, aero_states(k,iCell)%apa%particle(j)%weight_class)
          end do
          if (g_lo >= LAGR_GROUPS) exit
-         if (pmc_thin_all /= 1) g_hi = g_lo
+         if (pmc_thin_all == 0) g_hi = g_lo
          g_hi = min(g_hi, LAGR_GROUPS - 1)
          drop(1:n) = .false.
          moved(1:n) = .false.
+         win(1:n) = .true.
+         if (pmc_thin_all == 2) then
+            ! weight window: thin the lower half in w / w*
+            n_tot = 0.0_RKIND
+            m_tot = 0.0_RKIND
+            do j = 1, n
+               wj = lagr_w * 2.0_RKIND**(aero_states(k,iCell)%apa%particle(j)%weight_class - LAGR_G0)
+               key(j) = particle_dry_mass(aero_states(k,iCell)%apa%particle(j))
+               n_tot = n_tot + wj
+               m_tot = m_tot + wj * key(j)
+            end do
+            do j = 1, n
+               wj = lagr_w * 2.0_RKIND**(aero_states(k,iCell)%apa%particle(j)%weight_class - LAGR_G0)
+               rr(j) = wj * (1.0_RKIND / n_tot + key(j) / max(m_tot, tiny(1.0_RKIND)))
+               sel(j) = j
+            end do
+            key(1:n) = rr(1:n)
+            call heap_sort_key(n, key, sel)
+            r_med = rr(sel(max(1, n/2)))
+            do j = 1, n
+               win(j) = rr(j) <= r_med
+            end do
+         end if
          ! one pass: the lightest class, or (PMC_THIN_ALL) every class; particles moved up a
          ! class in this pass are not thinned again in it
          do g_sel = g_lo, g_hi
@@ -2900,7 +2946,7 @@ contains
          m = 0
          do j = 1, n
             if (aero_states(k,iCell)%apa%particle(j)%weight_class /= g_sel) cycle
-            if (moved(j)) cycle
+            if (moved(j) .or. .not. win(j)) cycle
             m = m + 1
             sel(m) = j
             key(m) = particle_dry_mass(aero_states(k,iCell)%apa%particle(j))
@@ -2913,7 +2959,7 @@ contains
          if (m == 0) cycle
          call heap_sort_key(m, key, sel)      ! m reaches thousands at 1000+ particles per cell
          ! thin only the lightest fraction of the class (sorted by dry mass, pairings 0 and 2)
-         if (pmc_thin_frac < 1.0_RKIND .and. pmc_thin_pair /= 1 .and. pmc_thin_all /= 1) &
+         if (pmc_thin_frac < 1.0_RKIND .and. pmc_thin_pair /= 1 .and. pmc_thin_all == 0) &
               m = min(m, max(2, nint(pmc_thin_frac * real(m, RKIND))))
          w_sel = lagr_w * 2.0_RKIND**(g_sel - LAGR_G0)
          ! the pairs: (sel(a), sel(a+1)) in sorted order, or greedy nearest in composition
@@ -4370,7 +4416,13 @@ contains
                   vols(i_cl) = 0.6066d0 * m_new / aero_data%density(i_cl)
                end if
                g_p = g_new
-               if (i_grp == 2) then
+               if (emit_bridge == 1 .and. emit_mfrac > 0.0_RKIND) then
+                  w_p = w_new / ((1.0_RKIND - emit_mfrac) + emit_mfrac * m_new / m_kind)
+                  x2 = log(w_p / lagr_w) / log(2.0d0)
+                  g_p = LAGR_G0 + floor(x2)
+                  if (pmc_random() < w_p / (lagr_w * 2.0d0**(g_p - LAGR_G0)) - 1.0d0) g_p = g_p + 1
+                  g_p = max(1, min(LAGR_GROUPS, g_p))
+               else if (i_grp == 2) then
                   w_p = w_new * m_kind / m_new
                   x2 = log(w_p / lagr_w) / log(2.0d0)
                   g_p = LAGR_G0 + floor(x2)
@@ -4458,12 +4510,13 @@ contains
       !> and number are exact in expectation.
       subroutine emit_dust(m_kg)
          real (kind=RKIND), intent(in) :: m_kg
-         integer, parameter :: N_DRAW = 2
+         integer :: N_DRAW
          integer :: i_d, ibd, g_new
          real (kind=RKIND) :: u, n_tgt, x2
          real (kind=dp) :: d_new, v_new
 
          if (m_kg <= 0.0_RKIND .or. pmc_n_part <= 0 .or. pmc_mode /= MODE_LAGR) return
+         N_DRAW = max(1, dust_ndraw)
          do i_d = 1, N_DRAW
             u = pmc_random()
             do ibd = 1, N_DU - 1

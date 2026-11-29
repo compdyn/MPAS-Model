@@ -612,6 +612,13 @@ module mpas_atm_partmc
    integer :: emit_bridge = 0
    !> PMC_DUST_NDRAW: computational particles per dust emission call (default 2)
    integer :: dust_ndraw = 2
+   !> PMC_DUST_NNUM: extra dust particles per call drawn from the number distribution (default 0:
+   !> none, all PMC_DUST_NDRAW particles from the mass distribution with weight M/(n m)). With
+   !> n_n > 0 every dust particle, whichever distribution drew it, gets the bridge weight
+   !> N/(n_n + n_m m/m_mean), the form of PartMC's number-mass weighting. The emitted mass is
+   !> flat in ln D inside each size bin, so the number density there is proportional to D^-3.
+   integer :: dust_nnum = 0
+   real (kind=dp) :: dun_cum(N_DU), du_nperkg = 0.0d0
    !> Sums by this task so far: carbonaceous number (reference, particles) and mass (inventory,
    !> particles, kg); sea salt number (expected, particles) and mass (particles, kg).
    real (kind=RKIND) :: emis_sums(7) = 0.0_RKIND
@@ -889,6 +896,8 @@ contains
       if (stat == 0) read(envval, *) emit_bridge
       call get_environment_variable('PMC_DUST_NDRAW', envval, status=stat)
       if (stat == 0) read(envval, *) dust_ndraw
+      call get_environment_variable('PMC_DUST_NNUM', envval, status=stat)
+      if (stat == 0) read(envval, *) dust_nnum
       call get_environment_variable('PMC_DMS_CHEM', envval, status=stat)
       if (stat == 0) pmc_dms_chem = (trim(envval) == '1')
       call get_environment_variable('PMC_NPF', envval, status=stat)
@@ -4523,23 +4532,52 @@ contains
          integer :: N_DRAW
          integer :: i_d, ibd, g_new
          real (kind=RKIND) :: u, n_tgt, x2
-         real (kind=dp) :: d_new, v_new
+         real (kind=dp) :: d_new, v_new, q_bin
 
          if (m_kg <= 0.0_RKIND .or. pmc_n_part <= 0 .or. pmc_mode /= MODE_LAGR) return
          N_DRAW = max(1, dust_ndraw)
-         do i_d = 1, N_DRAW
-            u = pmc_random()
-            do ibd = 1, N_DU - 1
-               if (u <= du_cum(ibd)) exit
+         if (dust_nnum > 0 .and. du_nperkg <= 0.0d0) then
+            ! number per bin per kg of dust: q_i <1/m>_i, <1/m> over D flat in ln D
+            do ibd = 1, N_DU
+               q_bin = du_cum(ibd)
+               if (ibd > 1) q_bin = du_cum(ibd) - du_cum(ibd-1)
+               dun_cum(ibd) = q_bin * 6.0d0 / (pii * aero_data%density(i_oin)) &
+                    * (real(du_edge(ibd), dp)**(-3) - real(du_edge(ibd+1), dp)**(-3)) &
+                    / (3.0d0 * log(real(du_edge(ibd+1) / du_edge(ibd), dp)))
+               if (ibd > 1) dun_cum(ibd) = dun_cum(ibd) + dun_cum(ibd-1)
             end do
-            d_new = du_edge(ibd) * (du_edge(ibd+1) / du_edge(ibd))**pmc_random()
+            du_nperkg = dun_cum(N_DU)
+            dun_cum = dun_cum / du_nperkg
+         end if
+         if (dust_nnum > 0) scalars(index_ref,1,iCell) = scalars(index_ref,1,iCell) &
+              + real(m_kg * du_nperkg, RKIND) / (areaCell(iCell) * m1)
+         do i_d = 1, N_DRAW + max(0, dust_nnum)
+            u = pmc_random()
+            if (i_d <= N_DRAW) then
+               do ibd = 1, N_DU - 1
+                  if (u <= du_cum(ibd)) exit
+               end do
+               d_new = du_edge(ibd) * (du_edge(ibd+1) / du_edge(ibd))**pmc_random()
+            else
+               do ibd = 1, N_DU - 1
+                  if (u <= dun_cum(ibd)) exit
+               end do
+               ! density proportional to D^-3 in ln D inside the bin
+               d_new = (real(du_edge(ibd), dp)**(-3) - pmc_random() &
+                        * (real(du_edge(ibd), dp)**(-3) - real(du_edge(ibd+1), dp)**(-3)))**(-1.0d0/3.0d0)
+            end if
             v_new = pii / 6.0d0 * d_new**3
-            n_tgt = m_kg / real(N_DRAW, kind=RKIND) / real(v_new * aero_data%density(i_oin), kind=RKIND)
+            if (dust_nnum > 0) then
+               n_tgt = real(m_kg * du_nperkg / (real(dust_nnum, dp) + real(N_DRAW, dp) &
+                       * v_new * aero_data%density(i_oin) * du_nperkg), RKIND)
+            else
+               n_tgt = m_kg / real(N_DRAW, kind=RKIND) / real(v_new * aero_data%density(i_oin), kind=RKIND)
+            end if
             x2 = log(n_tgt / lagr_w) / log(2.0_RKIND)
             g_new = floor(x2)
             if (pmc_random() < 2.0_RKIND**(x2 - real(g_new, kind=RKIND)) - 1.0_RKIND) g_new = g_new + 1
             g_new = max(1, min(LAGR_GROUPS, g_new + LAGR_G0))
-            scalars(index_ref,1,iCell) = scalars(index_ref,1,iCell) + n_tgt / (areaCell(iCell) * m1)
+            if (dust_nnum <= 0) scalars(index_ref,1,iCell) = scalars(index_ref,1,iCell) + n_tgt / (areaCell(iCell) * m1)
             kind_mass(K_DUST) = kind_mass(K_DUST) + lagr_w * 2.0_RKIND**(g_new - LAGR_G0) &
                                                     * real(v_new * aero_data%density(i_oin), kind=RKIND)
             call aero_particle_zero(particle, aero_data)

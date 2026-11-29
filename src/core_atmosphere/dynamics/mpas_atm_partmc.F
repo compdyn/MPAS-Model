@@ -7868,8 +7868,11 @@ contains
       real (kind=RKIND) :: wt
       integer :: g_n_cell_out, g_n_part_out, clock0, clock1, clock_rate
       integer :: ncid, d_cell, d_part, d_spec, varid, stat
-      integer, allocatable :: c_id(:), c_lev(:), c_npart(:), c_start(:), p_source(:)
+      integer, allocatable :: c_id(:), c_lev(:), c_npart(:), c_start(:), p_source(:), p_ncomp(:)
       integer (kind=I8KIND), allocatable :: p_id(:)
+      real (kind=dp), allocatable :: p_ctime(:)
+      real (kind=dp) :: t_abs
+      integer :: mo_out
       real (kind=RKIND), allocatable :: c_lat(:), c_lon(:), c_z(:), c_vol(:), c_num(:), c_numref(:), &
                                         c_temp(:), c_pres(:), c_qv(:), c_rho(:), c_mass(:,:)
       real (kind=R4KIND), allocatable :: p_mass(:,:)
@@ -7921,7 +7924,8 @@ contains
                   c_lat(n_cell_out), c_lon(n_cell_out), c_z(n_cell_out), c_vol(n_cell_out), &
                   c_num(n_cell_out), c_numref(n_cell_out), c_temp(n_cell_out), c_pres(n_cell_out), &
                   c_qv(n_cell_out), c_rho(n_cell_out), c_mass(n_spec, n_cell_out))
-         allocate(p_mass(n_spec, n_part_out), p_source(n_part_out), p_id(n_part_out), p_wt(n_part_out))
+         allocate(p_mass(n_spec, n_part_out), p_source(n_part_out), p_id(n_part_out), p_wt(n_part_out), &
+                  p_ctime(n_part_out), p_ncomp(n_part_out))
          if (pmc_mode == MODE_LAGR) allocate(p_lat(n_part_out), p_lon(n_part_out), p_zeta(n_part_out))
 
          ic = 0
@@ -7963,6 +7967,8 @@ contains
                   p_mass(:,ip) = real(aero_states(k,iCell)%apa%particle(i_part)%vol * aero_data%density, kind=R4KIND)
                   p_source(ip) = aero_states(k,iCell)%apa%particle(i_part)%component(1)%source_id
                   p_id(ip) = int(aero_states(k,iCell)%apa%particle(i_part)%id, kind=I8KIND)
+                  p_ctime(ip) = aero_states(k,iCell)%apa%particle(i_part)%component(1)%create_time
+                  p_ncomp(ip) = aero_particle_n_components(aero_states(k,iCell)%apa%particle(i_part))
                end do
             end do
          end do
@@ -7978,9 +7984,12 @@ contains
             names = trim(names) // trim(aero_data%name(i_spec))
             if (i_spec < n_spec) names = trim(names) // ','
          end do
-         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'format_version', 2), 'att')
+         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'format_version', 3), 'att')
          call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'species', trim(names)), 'att')
-         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'sources', 'background,blob'), 'att')
+         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'source_code', &
+            'part_source = kind + 16 * region + 256 * cellID of emission (kind and region as in mpas_atm_partmc.F)'), 'att')
+         call model_date(domain, mo_out, t_abs)
+         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'time_since_2000_s', t_abs), 'att')
          call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'itimestep', itimestep), 'att')
          call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'time_s', real(itimestep, kind=RKIND)*dt), 'att')
          call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'mpi_task', domain % dminfo % my_proc_id), 'att')
@@ -8034,9 +8043,16 @@ contains
             call nc_check(nf90_put_var(ncid, varid, p_zeta), 'put part_zeta')
          end if
 
-         call nc_check(nf90_def_var(ncid, 'part_source', NF90_BYTE, (/d_part/), varid), 'def part_source')
-         call nc_check(nf90_put_att(ncid, varid, 'long_name', 'source of the particle, one-based index into sources'), 'att')
+         call nc_check(nf90_def_var(ncid, 'part_source', NF90_INT, (/d_part/), varid), 'def part_source')
+         call nc_check(nf90_put_att(ncid, varid, 'long_name', 'source code of the first component (see source_code)'), 'att')
          if (n_part_out > 0) call nc_check(nf90_put_var(ncid, varid, p_source), 'put part_source')
+         call nc_check(nf90_def_var(ncid, 'part_create_time', NF90_DOUBLE, (/d_part/), varid), 'def part_create_time')
+         call nc_check(nf90_put_att(ncid, varid, 'long_name', 'emission time of the first component'), 'att')
+         call nc_check(nf90_put_att(ncid, varid, 'units', 's since 2000-01-01 00:00'), 'att')
+         if (n_part_out > 0) call nc_check(nf90_put_var(ncid, varid, p_ctime), 'put part_create_time')
+         call nc_check(nf90_def_var(ncid, 'part_n_comp', NF90_INT, (/d_part/), varid), 'def part_n_comp')
+         call nc_check(nf90_put_att(ncid, varid, 'long_name', 'number of components (1 + coagulation events)'), 'att')
+         if (n_part_out > 0) call nc_check(nf90_put_var(ncid, varid, p_ncomp), 'put part_n_comp')
 
          call nc_check(nf90_def_var(ncid, 'part_id', NF90_INT64, (/d_part/), varid), 'def part_id')
          call nc_check(nf90_put_att(ncid, varid, 'long_name', 'particle identifier'), 'att')

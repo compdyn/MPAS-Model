@@ -288,6 +288,10 @@ module mpas_atm_partmc
    logical :: settings_read = .false.
    !> Target number of computational particles per cell (0 disables particles). Env: PMC_N_PART.
    integer :: pmc_n_part = 0
+   !> Target per cell above level pmc_n_part_ktop (0: pmc_n_part at all levels). Env: PMC_N_PART_TOP.
+   integer :: pmc_n_part_top = 0
+   !> Highest level that uses pmc_n_part when pmc_n_part_top > 0. Env: PMC_N_PART_KTOP.
+   integer :: pmc_n_part_ktop = 25
    !> Whether the class scalars are reset from the particle counts before every step (flux mode).
    logical :: pmc_coupled = .true.
    !> Transport scheme and number of weight classes (flux mode only).
@@ -740,6 +744,10 @@ contains
       settings_read = .true.
       call get_environment_variable('PMC_N_PART', envval, status=stat)
       if (stat == 0) read(envval, *) pmc_n_part
+      call get_environment_variable('PMC_N_PART_TOP', envval, status=stat)
+      if (stat == 0) read(envval, *) pmc_n_part_top
+      call get_environment_variable('PMC_N_PART_KTOP', envval, status=stat)
+      if (stat == 0) read(envval, *) pmc_n_part_ktop
       call get_environment_variable('PMC_COUPLED', envval, status=stat)
       if (stat == 0) pmc_coupled = (trim(envval) /= '0')
       call get_environment_variable('PMC_SCALE_HEIGHT', envval, status=stat)
@@ -1204,6 +1212,15 @@ contains
    end function cell_volume
 
 
+   !> Target number of computational particles in a box at level k: pmc_n_part up to level
+   !> pmc_n_part_ktop, and pmc_n_part_top above it when that is set.
+   pure integer function n_target(k)
+      integer, intent(in) :: k
+      n_target = pmc_n_part
+      if (pmc_n_part_top > 0 .and. k > pmc_n_part_ktop) n_target = pmc_n_part_top
+   end function n_target
+
+
    subroutine pos_append(p, x)
       type (pos_t), intent(inout) :: p
       real (kind=RKIND), intent(in) :: x(NPOS)
@@ -1579,7 +1596,7 @@ contains
                g = LAGR_G0
                if (lagr_control) then
                   ! the group that puts the count nearest the target in this cell
-                  g = LAGR_G0 + nint(log(conc_tot * vol / (real(pmc_n_part, kind=RKIND) * lagr_w)) / log(2.0_RKIND))
+                  g = LAGR_G0 + nint(log(conc_tot * vol / (real(n_target(k), kind=RKIND) * lagr_w)) / log(2.0_RKIND))
                   g = max(1, min(LAGR_GROUPS, g))
                end if
                f2 = conc_tot * vol / (lagr_w * 2.0_RKIND**(g - LAGR_G0))
@@ -1633,6 +1650,8 @@ contains
 
       call mpas_log_write('PartMC: target $i particles in each of $i cells', &
                           intArgs=(/pmc_n_part, nVertLevels*nCellsSolve/))
+      if (pmc_n_part_top > 0) call mpas_log_write('PartMC: target $i particles per cell above level $i', &
+                          intArgs=(/pmc_n_part_top, pmc_n_part_ktop/))
       call mpas_log_write('PartMC: $i species from ' // trim(aero_data_file), intArgs=(/n_spec/))
       allocate(mass_total_init(n_spec))
       call species_mass_totals(domain, mass_total_init)
@@ -2364,7 +2383,7 @@ contains
          integer, allocatable :: dest_face(:), idx(:)
          integer :: n_face, i_face, n_tot, n_c, n_rem, n_move, i_move, pick, j, cc, iEdge
 
-         allocate(dest_face(4*pmc_n_part + 16), idx(4*pmc_n_part + 16))
+         allocate(dest_face(4*max(pmc_n_part, pmc_n_part_top) + 16), idx(4*max(pmc_n_part, pmc_n_part_top) + 16))
          do iCell = 1, nCellsSolve
             do k = 1, nVertLevels
                n_tot = aero_state_n_part(aero_states(k,iCell))
@@ -2480,7 +2499,7 @@ contains
          real (kind=RKIND) :: r, vol_to, r_max
          integer :: n, j, cc
 
-         r_max = real(max(4, pmc_n_part / n_class), kind=RKIND)
+         r_max = real(max(4, n_target(k_to) / n_class), kind=RKIND)
 
          cc = part%weight_class
          vol_to = cell_volume(areaCell(cell_to), rdzw(k_to), zz(k_to,cell_to))
@@ -2916,9 +2935,9 @@ contains
       type(aero_particle_t) :: twin
 
       n = pos(k,iCell) % n
-      if (n > 2*pmc_n_part) allocate(sel(n), key(n), drop(n), pair(2,n), used(n), y(N_GRP,n), moved(n), &
+      if (n > 2*n_target(k)) allocate(sel(n), key(n), drop(n), pair(2,n), used(n), y(N_GRP,n), moved(n), &
                                       win(n), rr(n))
-      do while (n > 2*pmc_n_part)
+      do while (n > 2*n_target(k))
          g_lo = LAGR_GROUPS + 1
          g_hi = 0
          do j = 1, n
@@ -3094,7 +3113,7 @@ contains
          end do
          n = pos(k,iCell) % n
       end do
-      do while (n > 0 .and. n < pmc_n_part/2)
+      do while (n > 0 .and. n < n_target(k)/2)
          g_sel = 0
          do j = 1, n
             g_sel = max(g_sel, aero_states(k,iCell)%apa%particle(j)%weight_class)
@@ -4220,7 +4239,7 @@ contains
                   scalars(index_src2,k,iCell) = scalars(index_src2,k,iCell) + f / mk
                   if (pmc_n_part <= 0 .or. pmc_mode /= MODE_LAGR) cycle
                   n_cell = mk * scalars(index_ref,k,iCell) * areaCell(iCell)
-                  g = LAGR_G0 + nint(log(n_cell / (real(pmc_n_part, kind=RKIND) * lagr_w)) / log(2.0_RKIND))
+                  g = LAGR_G0 + nint(log(n_cell / (real(n_target(k), kind=RKIND) * lagr_w)) / log(2.0_RKIND))
                   g = max(1, min(LAGR_GROUPS, g))
                   w = lagr_w * 2.0_RKIND**(g - LAGR_G0)
                   f = f * areaCell(iCell) / w
@@ -4383,7 +4402,7 @@ contains
             n_have = n_have + lagr_w * 2.0_RKIND**(aero_states(kk,iCell)%apa%particle(jp)%weight_class - LAGR_G0)
          end do
          n_have = max(n_have, n_area * areaCell(iCell))
-         g_new = LAGR_G0 + nint(log(n_have / (real(pmc_n_part, kind=RKIND) * lagr_w)) / log(2.0_RKIND))
+         g_new = LAGR_G0 + nint(log(n_have / (real(n_target(kk), kind=RKIND) * lagr_w)) / log(2.0_RKIND))
          g_new = max(1, min(LAGR_GROUPS, g_new))
          w_new = lagr_w * 2.0_RKIND**(g_new - LAGR_G0)
          f_new = n_area * areaCell(iCell) / w_new
@@ -5972,7 +5991,7 @@ contains
          n_have = n_have + lagr_w * 2.0d0**(aero_states(k,iCell)%apa%particle(jp)%weight_class - LAGR_G0)
       end do
       n_have = max(n_have, n_cell)
-      g_new = LAGR_G0 + nint(log(n_have / (real(pmc_n_part, dp) * lagr_w)) / log(2.0d0))
+      g_new = LAGR_G0 + nint(log(n_have / (real(n_target(k), dp) * lagr_w)) / log(2.0d0))
       x2 = log(0.5d0 * mol_avail / mol_one / lagr_w) / log(2.0d0)
       g_new = min(g_new, LAGR_G0 + floor(x2))
       g_new = max(1, min(LAGR_GROUPS, g_new))
@@ -7225,7 +7244,7 @@ contains
          coag_kmin(:,:,k) = coag_kmin(:,:,k) / 1.05d0
          coag_kmax(:,:,k) = coag_kmax(:,:,k) * 1.05d0
       end do
-      allocate(ids(4*pmc_n_part + 16), xs(NPOS, 4*pmc_n_part + 16))
+      allocate(ids(4*max(pmc_n_part, pmc_n_part_top) + 16), xs(NPOS, 4*max(pmc_n_part, pmc_n_part_top) + 16))
       call cpu_time(tb)
       tc(1) = tb - ta
       dump = (itimestep <= pmc_coag_dump)
@@ -8119,6 +8138,8 @@ contains
          call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'mpi_task', domain % dminfo % my_proc_id), 'att')
          call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'n_particles', n_part_out), 'att')
          call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'n_part_target', pmc_n_part), 'att')
+         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'n_part_target_top', pmc_n_part_top), 'att')
+         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'n_part_target_ktop', pmc_n_part_ktop), 'att')
          call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'cell_fraction', pmc_out_frac), 'att')
 
          call def_put_int('cell_id', d_cell, 'global MPAS cell index', '1', c_id)

@@ -662,7 +662,7 @@ module mpas_atm_partmc
    !> weights w as PartMC sees them). Sums since the start of the run (per m3, summed over
    !> the checked cell-levels): realized change, expected change, number before.
    integer :: pmc_coag_check = 0
-   real (kind=RKIND) :: cchk(3) = 0.0_RKIND
+   real (kind=RKIND) :: cchk(5) = 0.0_RKIND
    integer :: n_coag_total = 0
    !> Coagulation kernel bounds per level and the temperature (K) and pressure (Pa) range they
    !> hold for (lo, hi); a level is recomputed only when its cells leave that range.
@@ -7181,8 +7181,8 @@ contains
       character(len=32) :: dump_name
       logical :: chk
       integer :: ic, jc, mchk
-      real (kind=dp) :: kij, chk_nb, chk_e, g_cchk(3)
-      real (kind=dp), allocatable :: wchk(:)
+      real (kind=dp) :: kij, chk_nb, chk_e, chk_v, g_cchk(5)
+      real (kind=dp), allocatable :: wchk(:), lchk(:)
 
       if (.not. pmc_coag .or. pmc_n_part <= 0) return
 
@@ -7352,11 +7352,13 @@ contains
                ! Smoluchowski expectation for this population over del_t (diagnostic only)
                mchk = aero_state_n_part(aero_states(k,iCell))
                if (allocated(wchk)) then
-                  if (size(wchk) < mchk) deallocate(wchk)
+                  if (size(wchk) < mchk) deallocate(wchk, lchk)
                end if
-               if (.not. allocated(wchk)) allocate(wchk(max(mchk, 64)))
+               if (.not. allocated(wchk)) allocate(wchk(max(mchk, 64)), lchk(max(mchk, 64)))
                chk_nb = 0.0d0
                chk_e = 0.0d0
+               chk_v = 0.0d0
+               lchk(1:mchk) = 0.0d0
                do ic = 1, mchk
                   wchk(ic) = aero_weight_array_num_conc(aero_states(k,iCell)%awa, &
                        aero_states(k,iCell)%apa%particle(ic), aero_data)
@@ -7367,10 +7369,21 @@ contains
                      call kernel(COAG_KERNEL_TYPE_BROWN, aero_states(k,iCell)%apa%particle(ic), &
                           aero_states(k,iCell)%apa%particle(jc), aero_data, env_state, kij)
                      chk_e = chk_e + kij * wchk(ic) * wchk(jc)
+                     ! loss rates (1/s) for the within-step depletion term, and the variance of the
+                     ! number change of an event between weights a <= b: 2ab - a^2 (new particle in
+                     ! the heavier class), at the event rate K b
+                     lchk(ic) = lchk(ic) + kij * wchk(jc)
+                     lchk(jc) = lchk(jc) + kij * wchk(ic)
+                     chk_v = chk_v + kij * wchk(ic) * wchk(jc) &
+                             * (2.0d0 * max(wchk(ic), wchk(jc)) - min(wchk(ic), wchk(jc)))
                   end do
                end do
                cchk(2) = cchk(2) - chk_e * del_t
                cchk(3) = cchk(3) + chk_nb
+               ! second order in del_t: -R dt + dt^2/2 dR/dt with dR/dt = -sum_i w_i L_i^2 from the
+               ! loss of the present particles (the gain from new particles is left out)
+               cchk(4) = cchk(4) + 0.5d0 * del_t**2 * sum(wchk(1:mchk) * lchk(1:mchk)**2)
+               cchk(5) = cchk(5) + chk_v * del_t
             end if
             call mc_coag(COAG_KERNEL_TYPE_BROWN, env_state, aero_data, aero_states(k,iCell), del_t, n_samp, n_coag)
             if (chk) then
@@ -7524,10 +7537,13 @@ contains
          cs2 = (/ coag_s, coag_s_sq /)
          call mpas_dmpar_sum_real_array(domain % dminfo, 2, cs2, g_cs2)
          if (pmc_coag_check > 0) then
-            call mpas_dmpar_sum_real_array(domain % dminfo, 3, cchk, g_cchk)
+            call mpas_dmpar_sum_real_array(domain % dminfo, 5, cchk, g_cchk)
             call mpas_log_write('PartMC coag check step $i: number change since the start of this run ' &
                                 // '(m-3, summed over checked cell-levels): realized $r, Smoluchowski $r, ' &
-                                // 'number before $r', intArgs=(/itimestep/), realArgs=(/g_cchk/))
+                                // 'number before $r', intArgs=(/itimestep/), realArgs=(/g_cchk(1:3)/))
+            call mpas_log_write('PartMC coag check step $i: second-order (within-step depletion) term $r, ' &
+                                // 'standard deviation of the realized change $r', intArgs=(/itimestep/), &
+                                realArgs=(/g_cchk(4), sqrt(max(g_cchk(5), 0.0d0))/))
          end if
          call mpas_log_write('PartMC coagulation step $i: particle sulfur added since the start of this run $r mol, ' &
                              // 'standard deviation if unbiased $r mol', intArgs=(/itimestep/), &

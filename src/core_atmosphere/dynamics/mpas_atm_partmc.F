@@ -7263,8 +7263,8 @@ contains
       call cpu_time(tb)
       tc(1) = tb - ta
       dump = (itimestep <= pmc_coag_dump)
+      if (dump .or. pmc_coag_check > 0) call mpas_pool_get_array(mesh, 'indexToCellID', indexToCellID)
       if (dump) then
-         call mpas_pool_get_array(mesh, 'indexToCellID', indexToCellID)
          if (.not. coag_dump_open) then
             write(dump_name, '(a,i4.4,a)') 'coag_dump_r', domain % dminfo % my_proc_id, '.txt'
             open(newunit=coag_dump_unit, file=trim(dump_name), status='replace', action='write')

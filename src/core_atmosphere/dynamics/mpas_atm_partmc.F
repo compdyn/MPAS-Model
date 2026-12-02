@@ -656,6 +656,13 @@ module mpas_atm_partmc
    !> report cells where the two calls differ (memory-dependent results)
    logical :: pmc_coag_twice = .false.
    integer :: coag_twice_bad = 0
+   !> PMC_COAG_CHECK=n (default 0, diagnostic only): in about one cell-level in n each step,
+   !> compare the change in number concentration made by mc_coag with the Smoluchowski
+   !> expectation for the same particles, -1/2 sum_{i/=j} K_ij w_i w_j dt (Brownian kernel,
+   !> weights w as PartMC sees them). Sums since the start of the run (per m3, summed over
+   !> the checked cell-levels): realized change, expected change, number before.
+   integer :: pmc_coag_check = 0
+   real (kind=RKIND) :: cchk(3) = 0.0_RKIND
    integer :: n_coag_total = 0
    !> Coagulation kernel bounds per level and the temperature (K) and pressure (Pa) range they
    !> hold for (lo, hi); a level is recomputed only when its cells leave that range.
@@ -771,6 +778,8 @@ contains
       end if
       call get_environment_variable('PMC_COAG_TWICE', envval, status=stat)
       if (stat == 0) pmc_coag_twice = (trim(envval) == '1')
+      call get_environment_variable('PMC_COAG_CHECK', envval, status=stat)
+      if (stat == 0) read(envval, *) pmc_coag_check
       call get_environment_variable('PMC_COAG_DUMP', envval, status=stat)
       if (stat == 0) read(envval, *) pmc_coag_dump
       call get_environment_variable('PMC_S_TRACE', envval, status=stat)
@@ -7170,6 +7179,10 @@ contains
       integer (kind=I8KIND) :: h_copy
       logical :: dump
       character(len=32) :: dump_name
+      logical :: chk
+      integer :: ic, jc, mchk
+      real (kind=dp) :: kij, chk_nb, chk_e, g_cchk(3)
+      real (kind=dp), allocatable :: wchk(:)
 
       if (.not. pmc_coag .or. pmc_n_part <= 0) return
 
@@ -7333,7 +7346,41 @@ contains
                h_copy = pmc_cell_hash(as_copy)
                call random_seed(put=rseed)
             end if
+            chk = .false.
+            if (pmc_coag_check > 0) chk = (mod(indexToCellID(iCell) + 7*k + 13*itimestep, pmc_coag_check) == 0)
+            if (chk) then
+               ! Smoluchowski expectation for this population over del_t (diagnostic only)
+               mchk = aero_state_n_part(aero_states(k,iCell))
+               if (allocated(wchk)) then
+                  if (size(wchk) < mchk) deallocate(wchk)
+               end if
+               if (.not. allocated(wchk)) allocate(wchk(max(mchk, 64)))
+               chk_nb = 0.0d0
+               chk_e = 0.0d0
+               do ic = 1, mchk
+                  wchk(ic) = aero_weight_array_num_conc(aero_states(k,iCell)%awa, &
+                       aero_states(k,iCell)%apa%particle(ic), aero_data)
+                  chk_nb = chk_nb + wchk(ic)
+               end do
+               do ic = 1, mchk
+                  do jc = ic + 1, mchk
+                     call kernel(COAG_KERNEL_TYPE_BROWN, aero_states(k,iCell)%apa%particle(ic), &
+                          aero_states(k,iCell)%apa%particle(jc), aero_data, env_state, kij)
+                     chk_e = chk_e + kij * wchk(ic) * wchk(jc)
+                  end do
+               end do
+               cchk(2) = cchk(2) - chk_e * del_t
+               cchk(3) = cchk(3) + chk_nb
+            end if
             call mc_coag(COAG_KERNEL_TYPE_BROWN, env_state, aero_data, aero_states(k,iCell), del_t, n_samp, n_coag)
+            if (chk) then
+               chk_e = 0.0d0
+               do ic = 1, aero_state_n_part(aero_states(k,iCell))
+                  chk_e = chk_e + aero_weight_array_num_conc(aero_states(k,iCell)%awa, &
+                       aero_states(k,iCell)%apa%particle(ic), aero_data)
+               end do
+               cchk(1) = cchk(1) + chk_e - chk_nb
+            end if
             if (pmc_coag_twice) then
                if (n_samp2 /= n_samp .or. n_coag2 /= n_coag .or. h_copy /= pmc_cell_hash(aero_states(k,iCell))) then
                   coag_twice_bad = coag_twice_bad + 1
@@ -7476,6 +7523,12 @@ contains
                              intArgs=(/itimestep, g_n_new/))
          cs2 = (/ coag_s, coag_s_sq /)
          call mpas_dmpar_sum_real_array(domain % dminfo, 2, cs2, g_cs2)
+         if (pmc_coag_check > 0) then
+            call mpas_dmpar_sum_real_array(domain % dminfo, 3, cchk, g_cchk)
+            call mpas_log_write('PartMC coag check step $i: number change since the start of this run ' &
+                                // '(m-3, summed over checked cell-levels): realized $r, Smoluchowski $r, ' &
+                                // 'number before $r', intArgs=(/itimestep/), realArgs=(/g_cchk/))
+         end if
          call mpas_log_write('PartMC coagulation step $i: particle sulfur added since the start of this run $r mol, ' &
                              // 'standard deviation if unbiased $r mol', intArgs=(/itimestep/), &
                              realArgs=(/g_cs2(1), sqrt(g_cs2(2))/))

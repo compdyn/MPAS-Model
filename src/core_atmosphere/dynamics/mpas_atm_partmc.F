@@ -1967,6 +1967,7 @@ contains
       integer :: n_part_total, n_part_min, n_part_max, n_moved, n_over, n_copy_max, n_clamp, n_t, n_thin, g_n_thin
       integer :: g_n_thinned, g_n_split
       integer :: g_n_part_total, g_n_part_min, g_n_part_max, g_n_moved, g_n_cells, g_n_over, g_n_copy_max, g_n_clamp
+      real (kind=RKIND) :: g_r_part_total, g_r_moved
       integer :: counts(MAX_CLASS)
       real (kind=RKIND) :: w_src, vol, m, x(NPOS), xe(3), d
       real (kind=RKIND) :: terr(3), g_terr(3), terr_max, g_terr_max
@@ -2240,8 +2241,9 @@ contains
             m2_ref0 = g_sums(15)
             m2_part0 = g_sums(16)
          end if
-         call mpas_dmpar_sum_int(domain % dminfo, n_part_total, g_n_part_total)
-         call mpas_dmpar_sum_int(domain % dminfo, n_moved, g_n_moved)
+         ! Particle counts summed in real: the global totals exceed 32 bits at 1000 per cell.
+         call mpas_dmpar_sum_real(domain % dminfo, real(n_part_total, kind=RKIND), g_r_part_total)
+         call mpas_dmpar_sum_real(domain % dminfo, real(n_moved, kind=RKIND), g_r_moved)
          call mpas_dmpar_sum_int(domain % dminfo, nCellsSolve*nVertLevels, g_n_cells)
          call mpas_dmpar_min_int(domain % dminfo, n_part_min, g_n_part_min)
          call mpas_dmpar_max_int(domain % dminfo, n_part_max, g_n_part_max)
@@ -2249,7 +2251,7 @@ contains
                              // 'moved frac = $r', intArgs=(/itimestep/), &
                              realArgs=(/sqrt(g_sums(1)/g_sums(2)), sqrt(g_sums(3)/g_sums(2)), &
                                         (g_sums(10) - g_sums(11))/g_sums(11), &
-                                        real(g_n_moved, kind=RKIND)/real(max(1,g_n_part_total), kind=RKIND)/))
+                                        g_r_moved/max(1.0_RKIND, g_r_part_total)/))
          call mpas_log_write('PartMC composition step $i: source-2 number L2 rel err = $r, Poisson level = $r, ' &
                              // 'total rel diff = $r', intArgs=(/itimestep/), &
                              realArgs=(/sqrt(g_sums(4)/g_sums(5)), sqrt(g_sums(6)/g_sums(5)), &
@@ -2262,8 +2264,9 @@ contains
                                 intArgs=(/itimestep/), &
                                 realArgs=(/sqrt(g_sums(7)/g_sums(8)), sqrt(g_sums(9)/g_sums(8))/))
          end if
-         call mpas_log_write('PartMC particles step $i: n_part per cell mean/min/max = $i $i $i', &
-                             intArgs=(/itimestep, g_n_part_total/g_n_cells, g_n_part_min, g_n_part_max/))
+         call mpas_log_write('PartMC particles step $i: n_part per cell mean/min/max = ' &
+                             // trim(i8str(nint(g_r_part_total/real(g_n_cells, kind=RKIND), kind=I8KIND))) &
+                             // ' $i $i', intArgs=(/itimestep, g_n_part_min, g_n_part_max/))
          call mpas_dmpar_sum_real_array(domain % dminfo, nVertLevels, err2_k, g_err2_k)
          call mpas_dmpar_sum_real_array(domain % dminfo, nVertLevels, norm2_k, g_norm2_k)
          lev_mean = 0.0_RKIND
@@ -2313,11 +2316,10 @@ contains
                              intArgs=(/itimestep/), realArgs=(/mass_dev/))
          if (pmc_mode == MODE_LAGR) then
             call mpas_dmpar_sum_int(domain % dminfo, n_clamp, g_n_clamp)
-            call mpas_dmpar_sum_int(domain % dminfo, n_thinned, g_n_thinned)
-            call mpas_dmpar_sum_int(domain % dminfo, n_split, g_n_split)
             call mpas_log_write('PartMC lagrangian step $i: particles held at the top or bottom = $i, ' &
-                                // 'removed by thinning so far = $i, added by splitting so far = $i', &
-                                intArgs=(/itimestep, g_n_clamp, g_n_thinned, g_n_split/))
+                                // 'removed by thinning so far = ' // trim(gsum_str(domain % dminfo, n_thinned)) &
+                                // ', added by splitting so far = ' // trim(gsum_str(domain % dminfo, n_split)), &
+                                intArgs=(/itimestep, g_n_clamp/))
          else
             call mpas_dmpar_max_real(domain % dminfo, p_sum_max, g_p_sum_max)
             call mpas_log_write('PartMC particles step $i: one-step L2 rel noise = $r, max outflow prob sum = $r', &
@@ -7468,10 +7470,10 @@ contains
                              intArgs=(/itimestep, coag_n_recompute/), realArgs=(/g_tc, g_tc_max/))
       end if
       if (mod(itimestep, 12) == 0) then
-         call mpas_dmpar_sum_int(domain % dminfo, n_coag_total, g_n_coag)
          call mpas_dmpar_sum_int(domain % dminfo, n_new, g_n_new)
-         call mpas_log_write('PartMC coagulation step $i: events so far = $i, particles placed at random this step = $i', &
-                             intArgs=(/itimestep, g_n_coag, g_n_new/))
+         call mpas_log_write('PartMC coagulation step $i: events so far = ' // trim(gsum_str(domain % dminfo, n_coag_total)) &
+                             // ', particles placed at random this step = $i', &
+                             intArgs=(/itimestep, g_n_new/))
          cs2 = (/ coag_s, coag_s_sq /)
          call mpas_dmpar_sum_real_array(domain % dminfo, 2, cs2, g_cs2)
          call mpas_log_write('PartMC coagulation step $i: particle sulfur added since the start of this run $r mol, ' &
@@ -7481,6 +7483,26 @@ contains
 #endif
 
    end subroutine atm_partmc_coagulation
+
+
+   !> A 64-bit integer as text, for log lines (mpas_log_write takes default integers only).
+   function i8str(n) result(s)
+      integer (kind=I8KIND), intent(in) :: n
+      character(len=24) :: s
+      write(s, '(i0)') n
+   end function i8str
+
+
+   !> The global sum of a per-task integer count, as text. Summed in real (exact below 2**53),
+   !> because global particle and event totals exceed 32 bits at 1000 particles per cell.
+   function gsum_str(dminfo, n) result(s)
+      type (dm_info), intent(in) :: dminfo
+      integer, intent(in) :: n
+      character(len=24) :: s
+      real (kind=RKIND) :: g
+      call mpas_dmpar_sum_real(dminfo, real(n, kind=RKIND), g)
+      s = i8str(nint(g, kind=I8KIND))
+   end function gsum_str
 
 
    !> The 64 bits of x folded into 30.
@@ -8209,10 +8231,10 @@ contains
       call system_clock(clock1)
       wall = real(clock1 - clock0, kind=RKIND) / real(clock_rate, kind=RKIND)
       call mpas_dmpar_sum_int(domain % dminfo, n_cell_out, g_n_cell_out)
-      call mpas_dmpar_sum_int(domain % dminfo, n_part_out, g_n_part_out)
       call mpas_dmpar_max_real(domain % dminfo, wall, g_wall)
-      call mpas_log_write('PartMC output step $i: wrote $i cells, $i particles, slowest task took $r s', &
-                          intArgs=(/itimestep, g_n_cell_out, g_n_part_out/), realArgs=(/g_wall/))
+      call mpas_log_write('PartMC output step $i: wrote $i cells, ' // trim(gsum_str(domain % dminfo, n_part_out)) &
+                          // ' particles, slowest task took $r s', &
+                          intArgs=(/itimestep, g_n_cell_out/), realArgs=(/g_wall/))
 
    contains
 

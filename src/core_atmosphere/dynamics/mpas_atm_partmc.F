@@ -688,7 +688,8 @@ module mpas_atm_partmc
    !> the model time of the first frame of this run (names the files).
    integer :: pmc_movie_interval = 0, pmc_movie_every = 1, n_movie_samples = 0
    character(len=256) :: pmc_movie_dir = 'pmc_movie'
-   integer, parameter :: N_MOV = 28
+   integer, parameter :: N_MOV = 30
+   logical :: movie_err = .false.
    real (kind=RKIND), allocatable :: movie_acc(:,:), movie_cell_xyz(:,:)
    real (kind=dp) :: movie_t0 = -1.0d0
    !> Restart files for the particle state: write interval (steps), step to read at start-up,
@@ -7830,6 +7831,19 @@ contains
          call mpas_log_write('PartMC output: ' // what // ': ' // trim(nf90_strerror(status)), messageType=MPAS_LOG_CRIT)
       end if
    end subroutine nc_check
+
+
+   !> As nc_check, for the movie output: an error is logged as a warning and sets movie_err
+   !> (atm_partmc_movie then turns the movie off on this task) instead of stopping the run.
+   subroutine mov_check(status, what)
+      integer, intent(in) :: status
+      character(len=*), intent(in) :: what
+      if (status /= NF90_NOERR) then
+         if (.not. movie_err) call mpas_log_write('PartMC movie: ' // what // ': ' // trim(nf90_strerror(status)), &
+                                                  messageType=MPAS_LOG_WARN)
+         movie_err = .true.
+      end if
+   end subroutine mov_check
 #endif
 
 
@@ -7887,6 +7901,9 @@ contains
    !>   26    m_water     aerosol water
    !>   27,28 mdist_bc, mdist_dust  BC and dust mass times the great-circle distance (km)
    !>                     from the cell where the particle was emitted
+   !>   29,30 mbc_src, mdust_src  BC and dust mass of particles whose source cell is known
+   !>                     (the denominators of the mean distances; background particles have none)
+   !> A failed write logs a warning and turns the movie output off on that task; the run goes on.
    !> Age and source are those of the particle's first component, as in atm_partmc_diag.
    !> Activation uses kappa-Koehler with the particle's own hygroscopicity (approximate form,
    !> as diag variables ccnk_*). Output only: the particles are not changed.
@@ -7913,7 +7930,7 @@ contains
       character(len=*), parameter :: var_names = 'm_bc,m_dust,m_seasalt,m_pom,m_soa,m_sia,' &
          // 'mage_bc,mcoat_bc,mbc_ccn0p3,mbc_bb,mage_dust,msol_dust,m_na,m_cl,num,ccn_0p3,' &
          // 'mage_all,msub_bc,msub_dust,msub_seasalt,msub_pom,msub_soa,msub_sia,mh_a,mh_h,' &
-         // 'm_water,mdist_bc,mdist_dust'
+         // 'm_water,mdist_bc,mdist_dust,mbc_src,mdust_src'
 
       if (pmc_n_part <= 0 .or. pmc_movie_interval <= 0) return
       if (mod(itimestep, pmc_movie_every) /= 0 .and. mod(itimestep, pmc_movie_interval) /= 0) return
@@ -8000,12 +8017,18 @@ contains
                      movie_acc(8,iCell) = movie_acc(8,iCell) + w * (m_tot - mg(1))
                      if (s_crit <= 0.003d0) movie_acc(9,iCell) = movie_acc(9,iCell) + w * mg(1)
                      if (mod(src, SRC_STRIDE) == K_BB) movie_acc(10,iCell) = movie_acc(10,iCell) + w * mg(1)
-                     if (dist >= 0.0d0) movie_acc(27,iCell) = movie_acc(27,iCell) + w * mg(1) * dist
+                     if (dist >= 0.0d0) then
+                        movie_acc(27,iCell) = movie_acc(27,iCell) + w * mg(1) * dist
+                        movie_acc(29,iCell) = movie_acc(29,iCell) + w * mg(1)
+                     end if
                   end if
                   if (mg(2) > 0.0d0) then
                      movie_acc(11,iCell) = movie_acc(11,iCell) + w * mg(2) * age_d
                      movie_acc(12,iCell) = movie_acc(12,iCell) + w * (mg(3) + mg(5) + mg(6))
-                     if (dist >= 0.0d0) movie_acc(28,iCell) = movie_acc(28,iCell) + w * mg(2) * dist
+                     if (dist >= 0.0d0) then
+                        movie_acc(28,iCell) = movie_acc(28,iCell) + w * mg(2) * dist
+                        movie_acc(30,iCell) = movie_acc(30,iCell) + w * mg(2)
+                     end if
                   end if
                   if (d_dry < 1.0d-6 .and. m_tot > 0.0d0) then
                      movie_acc(18:23,iCell) = movie_acc(18:23,iCell) + w * mg
@@ -8038,49 +8061,57 @@ contains
          domain % dminfo % my_proc_id, nint(movie_t0)
       inquire(file=trim(fname), exist=exists)
       if (.not. exists) then
-         call nc_check(nf90_create(trim(fname), NF90_NETCDF4, ncid), 'create ' // trim(fname))
-         call nc_check(nf90_def_dim(ncid, 'cell', nCellsSolve, d_cell), 'dim cell')
-         call nc_check(nf90_def_dim(ncid, 'variable', N_MOV, d_var), 'dim variable')
-         call nc_check(nf90_def_dim(ncid, 'frame', NF90_UNLIMITED, d_frame), 'dim frame')
-         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'variables', var_names), 'att')
-         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'units', 'column sums per m2: mass kg m-2, ' &
+         call mov_check(nf90_create(trim(fname), NF90_NETCDF4, ncid), 'create ' // trim(fname))
+         call mov_check(nf90_def_dim(ncid, 'cell', nCellsSolve, d_cell), 'dim cell')
+         call mov_check(nf90_def_dim(ncid, 'variable', N_MOV, d_var), 'dim variable')
+         call mov_check(nf90_def_dim(ncid, 'frame', NF90_UNLIMITED, d_frame), 'dim frame')
+         call mov_check(nf90_put_att(ncid, NF90_GLOBAL, 'variables', var_names), 'att')
+         call mov_check(nf90_put_att(ncid, NF90_GLOBAL, 'units', 'column sums per m2: mass kg m-2, ' &
             // 'num and ccn_0p3 m-2, mage_* kg m-2 day, mdist_* kg m-2 km, mh_* kg m-2 (mass times entropy)'), 'att')
-         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'steps_per_frame', pmc_movie_interval), 'att')
-         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'sample_every', pmc_movie_every), 'att')
-         call nc_check(nf90_def_var(ncid, 'cell_id', NF90_INT, (/d_cell/), varid), 'def cell_id')
-         call nc_check(nf90_def_var(ncid, 'lat', NF90_DOUBLE, (/d_cell/), varid), 'def lat')
-         call nc_check(nf90_def_var(ncid, 'lon', NF90_DOUBLE, (/d_cell/), varid), 'def lon')
-         call nc_check(nf90_def_var(ncid, 'time', NF90_DOUBLE, (/d_frame/), varid), 'def time')
-         call nc_check(nf90_put_att(ncid, varid, 'units', 'seconds since 2000-01-01 00:00:00'), 'att')
-         call nc_check(nf90_def_var(ncid, 'step', NF90_INT, (/d_frame/), varid), 'def step')
-         call nc_check(nf90_def_var(ncid, 'samples', NF90_INT, (/d_frame/), varid), 'def samples')
-         call nc_check(nf90_def_var(ncid, 'col', NF90_FLOAT, (/d_var, d_cell, d_frame/), varid, &
+         call mov_check(nf90_put_att(ncid, NF90_GLOBAL, 'steps_per_frame', pmc_movie_interval), 'att')
+         call mov_check(nf90_put_att(ncid, NF90_GLOBAL, 'sample_every', pmc_movie_every), 'att')
+         call mov_check(nf90_def_var(ncid, 'cell_id', NF90_INT, (/d_cell/), varid), 'def cell_id')
+         call mov_check(nf90_def_var(ncid, 'lat', NF90_DOUBLE, (/d_cell/), varid), 'def lat')
+         call mov_check(nf90_def_var(ncid, 'lon', NF90_DOUBLE, (/d_cell/), varid), 'def lon')
+         call mov_check(nf90_def_var(ncid, 'time', NF90_DOUBLE, (/d_frame/), varid), 'def time')
+         call mov_check(nf90_put_att(ncid, varid, 'units', 'seconds since 2000-01-01 00:00:00'), 'att')
+         call mov_check(nf90_def_var(ncid, 'step', NF90_INT, (/d_frame/), varid), 'def step')
+         call mov_check(nf90_def_var(ncid, 'samples', NF90_INT, (/d_frame/), varid), 'def samples')
+         call mov_check(nf90_def_var(ncid, 'col', NF90_FLOAT, (/d_var, d_cell, d_frame/), varid, &
                        chunksizes=(/N_MOV, nCellsSolve, 1/), deflate_level=1), 'def col')
-         call nc_check(nf90_enddef(ncid), 'enddef')
-         call nc_check(nf90_inq_varid(ncid, 'cell_id', varid), 'inq cell_id')
-         call nc_check(nf90_put_var(ncid, varid, indexToCellID(1:nCellsSolve)), 'put cell_id')
-         call nc_check(nf90_inq_varid(ncid, 'lat', varid), 'inq lat')
-         call nc_check(nf90_put_var(ncid, varid, latCell(1:nCellsSolve)), 'put lat')
-         call nc_check(nf90_inq_varid(ncid, 'lon', varid), 'inq lon')
-         call nc_check(nf90_put_var(ncid, varid, lonCell(1:nCellsSolve)), 'put lon')
+         call mov_check(nf90_enddef(ncid), 'enddef')
+         call mov_check(nf90_inq_varid(ncid, 'cell_id', varid), 'inq cell_id')
+         call mov_check(nf90_put_var(ncid, varid, indexToCellID(1:nCellsSolve)), 'put cell_id')
+         call mov_check(nf90_inq_varid(ncid, 'lat', varid), 'inq lat')
+         call mov_check(nf90_put_var(ncid, varid, latCell(1:nCellsSolve)), 'put lat')
+         call mov_check(nf90_inq_varid(ncid, 'lon', varid), 'inq lon')
+         call mov_check(nf90_put_var(ncid, varid, lonCell(1:nCellsSolve)), 'put lon')
          n_frame = 0
       else
-         call nc_check(nf90_open(trim(fname), NF90_WRITE, ncid), 'open ' // trim(fname))
-         call nc_check(nf90_inquire(ncid, unlimitedDimId=d_frame), 'inquire')
-         call nc_check(nf90_inquire_dimension(ncid, d_frame, len=n_frame), 'frames')
+         call mov_check(nf90_open(trim(fname), NF90_WRITE, ncid), 'open ' // trim(fname))
+         call mov_check(nf90_inquire(ncid, unlimitedDimId=d_frame), 'inquire')
+         call mov_check(nf90_inquire_dimension(ncid, d_frame, len=n_frame), 'frames')
       end if
       n_frame = n_frame + 1
-      call nc_check(nf90_inq_varid(ncid, 'time', varid), 'inq time')
-      call nc_check(nf90_put_var(ncid, varid, (/t_now/), start=(/n_frame/)), 'put time')
-      call nc_check(nf90_inq_varid(ncid, 'step', varid), 'inq step')
-      call nc_check(nf90_put_var(ncid, varid, (/itimestep/), start=(/n_frame/)), 'put step')
-      call nc_check(nf90_inq_varid(ncid, 'samples', varid), 'inq samples')
-      call nc_check(nf90_put_var(ncid, varid, (/n_movie_samples/), start=(/n_frame/)), 'put samples')
-      call nc_check(nf90_inq_varid(ncid, 'col', varid), 'inq col')
-      call nc_check(nf90_put_var(ncid, varid, out, start=(/1, 1, n_frame/), count=(/N_MOV, nCellsSolve, 1/)), &
+      call mov_check(nf90_inq_varid(ncid, 'time', varid), 'inq time')
+      call mov_check(nf90_put_var(ncid, varid, (/t_now/), start=(/n_frame/)), 'put time')
+      call mov_check(nf90_inq_varid(ncid, 'step', varid), 'inq step')
+      call mov_check(nf90_put_var(ncid, varid, (/itimestep/), start=(/n_frame/)), 'put step')
+      call mov_check(nf90_inq_varid(ncid, 'samples', varid), 'inq samples')
+      call mov_check(nf90_put_var(ncid, varid, (/n_movie_samples/), start=(/n_frame/)), 'put samples')
+      call mov_check(nf90_inq_varid(ncid, 'col', varid), 'inq col')
+      call mov_check(nf90_put_var(ncid, varid, out, start=(/1, 1, n_frame/), count=(/N_MOV, nCellsSolve, 1/)), &
                     'put col')
-      call nc_check(nf90_close(ncid), 'close')
+      call mov_check(nf90_close(ncid), 'close')
       deallocate(out)
+      if (movie_err) then
+         ! a failed write (full disk, quota, file system) turns the movie output off on this task
+         ! and leaves the run going: the movie is not needed for the run's results
+         call mpas_log_write('PartMC movie: output turned off on this task after an error in ' &
+                             // trim(fname), messageType=MPAS_LOG_WARN)
+         pmc_movie_interval = 0
+         return
+      end if
       if (domain % dminfo % my_proc_id == 0) then
          call mpas_log_write('PartMC movie step $i: frame $i written, $i samples', &
                              intArgs=(/itimestep, n_frame, n_movie_samples/))

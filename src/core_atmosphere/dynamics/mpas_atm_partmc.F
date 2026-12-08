@@ -129,6 +129,11 @@
 !                     and, in the same files, the mean deposition flux of every cell over the
 !                     period (particles by species group: dry, grid-scale and convective wet;
 !                     SO2, HNO3, NH3: dry and wet)
+!   PMC_MOVIE_INTERVAL write column fields of every cell for movies (burdens of the six
+!                     species groups and mixing-state sums, see atm_partmc_movie) every this
+!                     many steps, as the mean over samples taken every PMC_MOVIE_EVERY steps
+!                     (default 1), appended as frames to one NetCDF file per task in
+!                     PMC_MOVIE_DIR (default pmc_movie); 0 = never. Output only.
 !   PMC_OUT_INTERVAL  write particle files every this many steps (0 = never)
 !   PMC_OUT_FRAC      fraction of cells written each time (default 1)
 !   PMC_OUT_DIR       directory for particle files (default pmc_out)
@@ -678,6 +683,14 @@ module mpas_atm_partmc
    integer, parameter :: N_DIAG = 47, N_REG = 11
    real (kind=RKIND), allocatable :: diag_acc(:,:,:)
    integer, allocatable :: diag_group(:)
+   !> Column fields for movies (atm_partmc_movie): frame interval and sampling interval
+   !> (steps), directory, the column sums (variable, cell), the number of samples in them, and
+   !> the model time of the first frame of this run (names the files).
+   integer :: pmc_movie_interval = 0, pmc_movie_every = 1, n_movie_samples = 0
+   character(len=256) :: pmc_movie_dir = 'pmc_movie'
+   integer, parameter :: N_MOV = 28
+   real (kind=RKIND), allocatable :: movie_acc(:,:), movie_cell_xyz(:,:)
+   real (kind=dp) :: movie_t0 = -1.0d0
    !> Restart files for the particle state: write interval (steps), step to read at start-up,
    !> directory.
    integer :: pmc_restart_interval = 0, pmc_restart_read = 0
@@ -965,6 +978,12 @@ contains
       if (stat == 0) read(envval, *) pmc_diag_every
       call get_environment_variable('PMC_DIAG_DIR', envval, status=stat)
       if (stat == 0) pmc_diag_dir = envval
+      call get_environment_variable('PMC_MOVIE_INTERVAL', envval, status=stat)
+      if (stat == 0) read(envval, *) pmc_movie_interval
+      call get_environment_variable('PMC_MOVIE_EVERY', envval, status=stat)
+      if (stat == 0) read(envval, *) pmc_movie_every
+      call get_environment_variable('PMC_MOVIE_DIR', envval, status=stat)
+      if (stat == 0) pmc_movie_dir = envval
       call get_environment_variable('PMC_OUT_INTERVAL', envval, status=stat)
       if (stat == 0) read(envval, *) pmc_out_interval
       call get_environment_variable('PMC_OUT_FRAC', envval, status=stat)
@@ -7814,6 +7833,265 @@ contains
 #endif
 
 
+   !> Species group of each aerosol species for the diagnostics (0 = none): 1 BC, 2 dust (OIN,
+   !> Ca, CO3), 3 sea salt (Na, Cl), 4 primary organic (OC), 5 secondary organic, 6 secondary
+   !> inorganic (SO4, NO3, NH4, MSA).
+   subroutine set_diag_group()
+#ifdef MPAS_PARTMC
+      integer :: i_s
+
+      if (allocated(diag_group)) return
+      allocate(diag_group(n_spec))
+      diag_group = 0
+      do i_s = 1, n_spec
+         select case (trim(aero_data%name(i_s)))
+         case ('BC')
+            diag_group(i_s) = 1
+         case ('OIN', 'Ca', 'CO3')
+            diag_group(i_s) = 2
+         case ('Na', 'Cl')
+            diag_group(i_s) = 3
+         case ('OC')
+            diag_group(i_s) = 4
+         case ('ARO1', 'ARO2', 'ALK1', 'OLE1', 'API1', 'API2', 'LIM1', 'LIM2')
+            diag_group(i_s) = 5
+         case ('SO4', 'NO3', 'NH4', 'MSA')
+            diag_group(i_s) = 6
+         end select
+      end do
+#endif
+   end subroutine set_diag_group
+
+
+   !> Column fields of every cell for movies.
+   !>
+   !> Every PMC_MOVIE_EVERY steps the particles of each column are added to column sums
+   !> (sum over levels of the per-volume value times the layer depth, so per m^2 of ground);
+   !> every PMC_MOVIE_INTERVAL steps the means are appended as one frame to this task's file
+   !> PMC_MOVIE_DIR/movie_r<task>_t<model time of the first frame>.nc and the sums start again.
+   !> Variables (masses dry, kg m-2; water left out except in m_water):
+   !>   1-6   m_bc, m_dust, m_seasalt, m_pom, m_soa, m_sia: burdens of the six groups
+   !>   7     mage_bc     BC mass times its age (days) -> mean age of BC
+   !>   8     mcoat_bc    non-BC dry mass on particles that contain BC -> coating per BC mass
+   !>   9     mbc_ccn0p3  BC mass on particles that activate at 0.3% supersaturation
+   !>   10    mbc_bb      BC mass from biomass burning (the rest is from the inventory sectors)
+   !>   11    mage_dust   dust mass times its age (days)
+   !>   12    msol_dust   soluble mass (groups 3, 5, 6) on particles that contain dust
+   !>   13,14 m_na, m_cl  sodium and chloride (chloride depletion of sea salt)
+   !>   15,16 num, ccn_0p3   number (m-2), and number that activates at 0.3%
+   !>   17    mage_all    all dry mass times its age (days)
+   !>   18-23 msub_*      submicron (dry diameter < 1 um) burdens of the six groups
+   !>   24,25 mh_a, mh_h  submicron mass times per-particle mixing entropy (six groups; and
+   !>                     non-hygroscopic against hygroscopic), as in atm_partmc_diag, for the
+   !>                     column mixing state indices chi_a and chi_h
+   !>   26    m_water     aerosol water
+   !>   27,28 mdist_bc, mdist_dust  BC and dust mass times the great-circle distance (km)
+   !>                     from the cell where the particle was emitted
+   !> Age and source are those of the particle's first component, as in atm_partmc_diag.
+   !> Activation uses kappa-Koehler with the particle's own hygroscopicity (approximate form,
+   !> as diag variables ccnk_*). Output only: the particles are not changed.
+   subroutine atm_partmc_movie(domain, itimestep)
+
+      type (domain_type), intent(inout) :: domain
+      integer, intent(in) :: itimestep
+
+#ifdef MPAS_PARTMC
+      type (mpas_pool_type), pointer :: mesh, state, diag
+      real (kind=RKIND), dimension(:,:,:), pointer :: scalars
+      real (kind=RKIND), dimension(:,:), pointer :: theta_m, exner, zgrid
+      real (kind=RKIND), dimension(:), pointer :: latCell, lonCell
+      integer, dimension(:), pointer :: indexToCellID
+      integer, pointer :: nCellsSolve, nVertLevels, index_qv
+      integer :: iCell, k, j, i_s, g, ncid, d_cell, d_var, d_frame, varid, n_frame, mo_d, src, sc
+      integer :: i_na, i_cl, n_glob, ierr
+      real (kind=dp) :: nc, d_dry, mg(6), m_tot, h_a, h_h, p, m_nh, m_hy, t_now, age_d, kap, a_k
+      real (kind=dp) :: s_crit, dz, w, temp, dist
+      real (kind=RKIND), allocatable :: xyz_loc(:,:)
+      real (kind=R4KIND), allocatable :: out(:,:)
+      character(len=512) :: fname
+      logical :: exists
+      character(len=*), parameter :: var_names = 'm_bc,m_dust,m_seasalt,m_pom,m_soa,m_sia,' &
+         // 'mage_bc,mcoat_bc,mbc_ccn0p3,mbc_bb,mage_dust,msol_dust,m_na,m_cl,num,ccn_0p3,' &
+         // 'mage_all,msub_bc,msub_dust,msub_seasalt,msub_pom,msub_soa,msub_sia,mh_a,mh_h,' &
+         // 'm_water,mdist_bc,mdist_dust'
+
+      if (pmc_n_part <= 0 .or. pmc_movie_interval <= 0) return
+      if (mod(itimestep, pmc_movie_every) /= 0 .and. mod(itimestep, pmc_movie_interval) /= 0) return
+
+      call mpas_pool_get_subpool(domain % blocklist % structs, 'mesh', mesh)
+      call mpas_pool_get_subpool(domain % blocklist % structs, 'state', state)
+      call mpas_pool_get_subpool(domain % blocklist % structs, 'diag', diag)
+      call mpas_pool_get_dimension(mesh, 'nCellsSolve', nCellsSolve)
+      call mpas_pool_get_dimension(mesh, 'nVertLevels', nVertLevels)
+      call mpas_pool_get_array(mesh, 'latCell', latCell)
+      call mpas_pool_get_array(mesh, 'lonCell', lonCell)
+      call mpas_pool_get_array(mesh, 'indexToCellID', indexToCellID)
+
+      if (.not. allocated(movie_acc)) then
+         allocate(movie_acc(N_MOV, nCellsSolve))
+         movie_acc = 0.0_RKIND
+         call set_diag_group()
+         ! unit vectors of all cells by global ID, for the distance from the source cell
+         call mpas_dmpar_max_int(domain % dminfo, maxval(indexToCellID(1:nCellsSolve)), n_glob)
+         allocate(xyz_loc(3, n_glob), movie_cell_xyz(3, n_glob))
+         xyz_loc = 0.0_RKIND
+         do iCell = 1, nCellsSolve
+            xyz_loc(1,indexToCellID(iCell)) = cos(latCell(iCell)) * cos(lonCell(iCell))
+            xyz_loc(2,indexToCellID(iCell)) = cos(latCell(iCell)) * sin(lonCell(iCell))
+            xyz_loc(3,indexToCellID(iCell)) = sin(latCell(iCell))
+         end do
+         call mpas_dmpar_sum_real_array(domain % dminfo, 3*n_glob, xyz_loc, movie_cell_xyz)
+         deallocate(xyz_loc)
+         call execute_command_line('mkdir -p ' // trim(pmc_movie_dir))
+      end if
+      n_glob = size(movie_cell_xyz, 2)
+
+      call model_date(domain, mo_d, t_now)
+      if (mod(itimestep, pmc_movie_every) == 0) then
+         call mpas_pool_get_dimension(state, 'index_qv', index_qv)
+         call mpas_pool_get_array(state, 'scalars', scalars, 2)
+         call mpas_pool_get_array(state, 'theta_m', theta_m, 2)
+         call mpas_pool_get_array(diag, 'exner', exner)
+         call mpas_pool_get_array(mesh, 'zgrid', zgrid)
+         i_na = aero_data_spec_by_name(aero_data, 'Na')
+         i_cl = aero_data_spec_by_name(aero_data, 'Cl')
+         do iCell = 1, nCellsSolve
+            do k = 1, nVertLevels
+               dz = zgrid(k+1,iCell) - zgrid(k,iCell)
+               temp = theta_m(k,iCell) / (1.0_RKIND + rvord*max(0.0_RKIND, scalars(index_qv,k,iCell))) &
+                      * exner(k,iCell)
+               ! Kelvin parameter A = 4 sigma M_w / (R T rho_w), as in atm_partmc_diag
+               a_k = 4.0d0 * 0.0728d0 * 0.018015d0 / (8.314d0 * temp * 1000.0d0)
+               do j = 1, aero_state_n_part(aero_states(k,iCell))
+                  associate (pt => aero_states(k,iCell)%apa%particle(j))
+                  nc = aero_weight_array_num_conc(aero_states(k,iCell)%awa, pt, aero_data)
+                  w = nc * dz
+                  mg = 0.0d0
+                  do i_s = 1, n_spec
+                     g = diag_group(i_s)
+                     if (g > 0) mg(g) = mg(g) + pt%vol(i_s) * aero_data%density(i_s)
+                  end do
+                  m_tot = sum(mg)
+                  d_dry = aero_particle_dry_diameter(pt, aero_data)
+                  kap = aero_particle_solute_kappa(pt, aero_data)
+                  s_crit = huge(1.0d0)
+                  if (kap > 1.0d-6 .and. d_dry > 0.0d0) s_crit = sqrt(4.0d0 * a_k**3 / (27.0d0 * kap * d_dry**3))
+                  age_d = (t_now - pt%component(1)%create_time) / 86400.0d0
+                  src = pt%component(1)%source_id
+                  ! distance (km) from the emitting cell, when the source code carries one
+                  sc = src / (SRC_STRIDE * SRC_STRIDE)
+                  dist = -1.0d0
+                  if (sc >= 1 .and. sc <= n_glob) then
+                     p = cos(latCell(iCell)) * cos(lonCell(iCell)) * movie_cell_xyz(1,sc) &
+                         + cos(latCell(iCell)) * sin(lonCell(iCell)) * movie_cell_xyz(2,sc) &
+                         + sin(latCell(iCell)) * movie_cell_xyz(3,sc)
+                     dist = 6371.229d0 * acos(max(-1.0d0, min(1.0d0, p)))
+                  end if
+                  movie_acc(1:6,iCell) = movie_acc(1:6,iCell) + w * mg
+                  movie_acc(15,iCell) = movie_acc(15,iCell) + w
+                  if (s_crit <= 0.003d0) movie_acc(16,iCell) = movie_acc(16,iCell) + w
+                  movie_acc(17,iCell) = movie_acc(17,iCell) + w * m_tot * age_d
+                  movie_acc(26,iCell) = movie_acc(26,iCell) + w * pt%vol(aero_data%i_water) &
+                                        * aero_data%density(aero_data%i_water)
+                  if (i_na > 0) movie_acc(13,iCell) = movie_acc(13,iCell) + w * pt%vol(i_na) * aero_data%density(i_na)
+                  if (i_cl > 0) movie_acc(14,iCell) = movie_acc(14,iCell) + w * pt%vol(i_cl) * aero_data%density(i_cl)
+                  if (mg(1) > 0.0d0) then
+                     movie_acc(7,iCell) = movie_acc(7,iCell) + w * mg(1) * age_d
+                     movie_acc(8,iCell) = movie_acc(8,iCell) + w * (m_tot - mg(1))
+                     if (s_crit <= 0.003d0) movie_acc(9,iCell) = movie_acc(9,iCell) + w * mg(1)
+                     if (mod(src, SRC_STRIDE) == K_BB) movie_acc(10,iCell) = movie_acc(10,iCell) + w * mg(1)
+                     if (dist >= 0.0d0) movie_acc(27,iCell) = movie_acc(27,iCell) + w * mg(1) * dist
+                  end if
+                  if (mg(2) > 0.0d0) then
+                     movie_acc(11,iCell) = movie_acc(11,iCell) + w * mg(2) * age_d
+                     movie_acc(12,iCell) = movie_acc(12,iCell) + w * (mg(3) + mg(5) + mg(6))
+                     if (dist >= 0.0d0) movie_acc(28,iCell) = movie_acc(28,iCell) + w * mg(2) * dist
+                  end if
+                  if (d_dry < 1.0d-6 .and. m_tot > 0.0d0) then
+                     movie_acc(18:23,iCell) = movie_acc(18:23,iCell) + w * mg
+                     h_a = 0.0d0
+                     do g = 1, 6
+                        p = mg(g) / m_tot
+                        if (p > 0.0d0) h_a = h_a - p * log(p)
+                     end do
+                     h_h = 0.0d0
+                     m_nh = mg(1) + mg(2) + mg(4)
+                     m_hy = mg(3) + mg(5) + mg(6)
+                     p = m_nh / m_tot
+                     if (m_nh > 0.0d0 .and. m_hy > 0.0d0) h_h = -p * log(p) - (1.0d0 - p) * log(1.0d0 - p)
+                     movie_acc(24,iCell) = movie_acc(24,iCell) + w * m_tot * h_a
+                     movie_acc(25,iCell) = movie_acc(25,iCell) + w * m_tot * h_h
+                  end if
+                  end associate
+               end do
+            end do
+         end do
+         n_movie_samples = n_movie_samples + 1
+      end if
+
+      if (mod(itimestep, pmc_movie_interval) /= 0 .or. n_movie_samples == 0) return
+
+      allocate(out(N_MOV, nCellsSolve))
+      out = real(movie_acc / real(n_movie_samples, kind=RKIND), kind=R4KIND)
+      if (movie_t0 < 0.0d0) movie_t0 = t_now
+      write(fname, '(a,"/movie_r",i5.5,"_t",i10.10,".nc")') trim(pmc_movie_dir), &
+         domain % dminfo % my_proc_id, nint(movie_t0)
+      inquire(file=trim(fname), exist=exists)
+      if (.not. exists) then
+         call nc_check(nf90_create(trim(fname), NF90_NETCDF4, ncid), 'create ' // trim(fname))
+         call nc_check(nf90_def_dim(ncid, 'cell', nCellsSolve, d_cell), 'dim cell')
+         call nc_check(nf90_def_dim(ncid, 'variable', N_MOV, d_var), 'dim variable')
+         call nc_check(nf90_def_dim(ncid, 'frame', NF90_UNLIMITED, d_frame), 'dim frame')
+         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'variables', var_names), 'att')
+         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'units', 'column sums per m2: mass kg m-2, ' &
+            // 'num and ccn_0p3 m-2, mage_* kg m-2 day, mdist_* kg m-2 km, mh_* kg m-2 (mass times entropy)'), 'att')
+         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'steps_per_frame', pmc_movie_interval), 'att')
+         call nc_check(nf90_put_att(ncid, NF90_GLOBAL, 'sample_every', pmc_movie_every), 'att')
+         call nc_check(nf90_def_var(ncid, 'cell_id', NF90_INT, (/d_cell/), varid), 'def cell_id')
+         call nc_check(nf90_def_var(ncid, 'lat', NF90_DOUBLE, (/d_cell/), varid), 'def lat')
+         call nc_check(nf90_def_var(ncid, 'lon', NF90_DOUBLE, (/d_cell/), varid), 'def lon')
+         call nc_check(nf90_def_var(ncid, 'time', NF90_DOUBLE, (/d_frame/), varid), 'def time')
+         call nc_check(nf90_put_att(ncid, varid, 'units', 'seconds since 2000-01-01 00:00:00'), 'att')
+         call nc_check(nf90_def_var(ncid, 'step', NF90_INT, (/d_frame/), varid), 'def step')
+         call nc_check(nf90_def_var(ncid, 'samples', NF90_INT, (/d_frame/), varid), 'def samples')
+         call nc_check(nf90_def_var(ncid, 'col', NF90_FLOAT, (/d_var, d_cell, d_frame/), varid, &
+                       chunksizes=(/N_MOV, nCellsSolve, 1/), deflate_level=1), 'def col')
+         call nc_check(nf90_enddef(ncid), 'enddef')
+         call nc_check(nf90_inq_varid(ncid, 'cell_id', varid), 'inq cell_id')
+         call nc_check(nf90_put_var(ncid, varid, indexToCellID(1:nCellsSolve)), 'put cell_id')
+         call nc_check(nf90_inq_varid(ncid, 'lat', varid), 'inq lat')
+         call nc_check(nf90_put_var(ncid, varid, latCell(1:nCellsSolve)), 'put lat')
+         call nc_check(nf90_inq_varid(ncid, 'lon', varid), 'inq lon')
+         call nc_check(nf90_put_var(ncid, varid, lonCell(1:nCellsSolve)), 'put lon')
+         n_frame = 0
+      else
+         call nc_check(nf90_open(trim(fname), NF90_WRITE, ncid), 'open ' // trim(fname))
+         call nc_check(nf90_inquire(ncid, unlimitedDimId=d_frame), 'inquire')
+         call nc_check(nf90_inquire_dimension(ncid, d_frame, len=n_frame), 'frames')
+      end if
+      n_frame = n_frame + 1
+      call nc_check(nf90_inq_varid(ncid, 'time', varid), 'inq time')
+      call nc_check(nf90_put_var(ncid, varid, (/t_now/), start=(/n_frame/)), 'put time')
+      call nc_check(nf90_inq_varid(ncid, 'step', varid), 'inq step')
+      call nc_check(nf90_put_var(ncid, varid, (/itimestep/), start=(/n_frame/)), 'put step')
+      call nc_check(nf90_inq_varid(ncid, 'samples', varid), 'inq samples')
+      call nc_check(nf90_put_var(ncid, varid, (/n_movie_samples/), start=(/n_frame/)), 'put samples')
+      call nc_check(nf90_inq_varid(ncid, 'col', varid), 'inq col')
+      call nc_check(nf90_put_var(ncid, varid, out, start=(/1, 1, n_frame/), count=(/N_MOV, nCellsSolve, 1/)), &
+                    'put col')
+      call nc_check(nf90_close(ncid), 'close')
+      deallocate(out)
+      if (domain % dminfo % my_proc_id == 0) then
+         call mpas_log_write('PartMC movie step $i: frame $i written, $i samples', &
+                             intArgs=(/itimestep, n_frame, n_movie_samples/))
+      end if
+      movie_acc = 0.0_RKIND
+      n_movie_samples = 0
+#endif
+
+   end subroutine atm_partmc_movie
+
+
    !> Time-mean aerosol fields of every cell, for maps.
    !>
    !> Every PMC_DIAG_EVERY steps the particles of each cell are added to sums; every
@@ -7865,6 +8143,7 @@ contains
          // 'ccnk_0p1,ccnk_0p3,ccni_0p1,ccni_0p3,mage_bc_ccn0p1,mage_bc_ccn0p3,' &
          // 'msub_so4,msub_no3,msub_nh4'
 
+      call atm_partmc_movie(domain, itimestep)
       if (pmc_n_part <= 0 .or. pmc_diag_interval <= 0) return
       dep_steps = dep_steps + 1
 
@@ -7875,25 +8154,9 @@ contains
       call mpas_pool_get_dimension(mesh, 'nVertLevels', nVertLevels)
 
       if (.not. allocated(diag_acc)) then
-         allocate(diag_acc(N_DIAG, nVertLevels, nCellsSolve), diag_group(n_spec))
+         allocate(diag_acc(N_DIAG, nVertLevels, nCellsSolve))
          diag_acc = 0.0_RKIND
-         diag_group = 0
-         do i_s = 1, n_spec
-            select case (trim(aero_data%name(i_s)))
-            case ('BC')
-               diag_group(i_s) = 1
-            case ('OIN', 'Ca', 'CO3')
-               diag_group(i_s) = 2
-            case ('Na', 'Cl')
-               diag_group(i_s) = 3
-            case ('OC')
-               diag_group(i_s) = 4
-            case ('ARO1', 'ARO2', 'ALK1', 'OLE1', 'API1', 'API2', 'LIM1', 'LIM2')
-               diag_group(i_s) = 5
-            case ('SO4', 'NO3', 'NH4', 'MSA')
-               diag_group(i_s) = 6
-            end select
-         end do
+         call set_diag_group()
          call execute_command_line('mkdir -p ' // trim(pmc_diag_dir))
       end if
 

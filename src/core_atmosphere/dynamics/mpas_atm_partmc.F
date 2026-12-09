@@ -6616,7 +6616,11 @@ contains
    !> longitude, altitude and time are set for MOSAIC's solar zenith angle.
    subroutine atm_partmc_chemistry(domain, itimestep)
 
-#ifdef MPAS_PARTMC_MOSAIC
+#ifdef MPAS_PARTMC_MOSAIC_V2
+      use module_data_mosaic_boxmod, only : rlon, rlat, zalt_m, tbeg_sec
+      use module_data_mosaic_aero, only : ndiag_astem_stepcap, ndiag_zero_water, ndiag_astem_negative, &
+         ndiag_negative_voldry, ndiag_massbal, ndiag_gas_dlsodes_fail, ndiag_gas_fail
+#elif defined(MPAS_PARTMC_MOSAIC)
       use module_data_mosaic_main, only : rlon, rlat, zalt_m, tbeg_sec
 #endif
 
@@ -6624,6 +6628,9 @@ contains
       integer, intent(in) :: itimestep
 
 #ifdef MPAS_PARTMC_MOSAIC
+#ifdef MPAS_PARTMC_MOSAIC_V2
+      real (kind=RKIND) :: mdiag(7), g_mdiag(7)
+#endif
       type (mpas_pool_type), pointer :: mesh, state, diag
       real (kind=RKIND), dimension(:,:,:), pointer :: scalars
       real (kind=RKIND), dimension(:,:), pointer :: theta_m, exner, pressure_p, pressure_base, zgrid, zz
@@ -7029,6 +7036,15 @@ contains
       end if
       if (mod(itimestep, 12) == 0 .or. itimestep == 1) then
          call mpas_log_write('PartMC: largest cos(zenith) diff of MOSAIC from a direct calculation $r', realArgs=(/g_zen/))
+#ifdef MPAS_PARTMC_MOSAIC_V2
+         ! MOSAIC v2 events counted instead of stopping the run (since the start of this run, all tasks)
+         mdiag = real((/ ndiag_astem_stepcap, ndiag_zero_water, ndiag_astem_negative, ndiag_negative_voldry, &
+                         ndiag_massbal, ndiag_gas_dlsodes_fail, ndiag_gas_fail /), RKIND)
+         call mpas_dmpar_sum_real_array(domain % dminfo, 7, mdiag, g_mdiag)
+         call mpas_log_write('PartMC: MOSAIC events: ASTEM step cap $r, zero water $r, negatives zeroed $r, ' &
+                             // 'negative dry volume $r, mass balance $r, DLSODES failed $r, gas step failed $r', &
+                             realArgs=g_mdiag)
+#endif
          if (pmc_npf > 0) then
             npf_g = (/ npf_n, npf_s /)
             call mpas_dmpar_sum_real_array(domain % dminfo, 2, npf_g, g_npf)

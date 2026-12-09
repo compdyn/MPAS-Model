@@ -806,9 +806,16 @@ ifneq "$(PARTMC)" ""
 endif
 
 ifneq "$(MOSAIC)" ""
+ifneq "$(MOSAIC_V2)" ""
+	# open-atmos MOSAIC v2 (MOSAIC=.../MOSAIC_v2, built with Makefile.lib)
+	FCINCLUDES += -I$(MOSAIC)/include
+	LIBS += -L$(MOSAIC)/lib -lmosaic
+	override CPPFLAGS += -DMPAS_PARTMC_MOSAIC -DMPAS_PARTMC_MOSAIC_V2
+else
 	FCINCLUDES += -I$(MOSAIC)/datamodules
 	LIBS += -L$(MOSAIC) -lmosaic
 	override CPPFLAGS += -DMPAS_PARTMC_MOSAIC
+endif
 endif
 
 ifneq "$(LAPACK)" ""
